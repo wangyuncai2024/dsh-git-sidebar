@@ -37,6 +37,10 @@ import {
   probeJobs,
   MIRROR_CANDIDATES,
   resetCsrfTokens,
+  networkEnv,
+  gitConfigEnv,
+  LOW_SPEED_LIMIT,
+  LOW_SPEED_TIME_S,
 } from '../lib/index.js'
 
 const DEFAULT_MIRROR = MIRROR_CANDIDATES[0].prefix
@@ -59,9 +63,13 @@ async function gitVersion() {
 }
 
 /** 跑一次真实的 git；非零退出不抛异常，归一化成 { code, stdout, stderr }。 */
-async function runGitRaw(argv, cwd) {
+async function runGitRaw(argv, cwd, extraEnv) {
   try {
-    const result = await execFileAsync('git', argv, { cwd, timeout: 30000 })
+    const result = await execFileAsync('git', argv, {
+      cwd,
+      timeout: 30000,
+      ...(extraEnv === undefined ? {} : { env: { ...process.env, ...extraEnv } }),
+    })
     return { code: 0, stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') }
   } catch (error) {
     const raw = error ?? {}
@@ -181,10 +189,20 @@ test(
       const { args } = networkExtraArgs('fetch', config)
       // 拿 -c 片段去问一个一定会被解析到的配置项：漏了 -c 时 git 会以
       // 「不是一个 git 命令」退出，这里就拿到非零退出码。
-      const result = await runGitRaw([...args, 'config', '--get', 'http.lowSpeedTime'], dir)
+      const result = await runGitRaw(
+        [...args, 'config', '--get', 'url.https://gh-proxy.com/https://github.com/.insteadOf'],
+        dir,
+      )
       assert.equal(result.code, 0, `git 拒绝了注入片段：${result.stderr}`)
-      assert.equal(result.stdout.trim(), '60', '片段里的 lowSpeedTime 应该真的被 git 读到了')
+      assert.equal(result.stdout.trim(), 'https://github.com/', 'insteadOf 真的被 git 读到了')
       assert.ok(!/不是一个 git 命令|is not a git command/.test(result.stderr), '不能出现「不是一个 git 命令」')
+
+      // 低速中断走环境变量：同样要真的被 git 读到（GIT_CONFIG_COUNT 需要 git 2.31+，
+      // 老版本会忽略这组变量 —— 后果只是「没有低速中断」，不是命令出错）。
+      const envProbe = await runGitRaw(['config', '--get', 'http.lowSpeedTime'], dir, networkEnv('fetch'))
+      if (envProbe.code === 0) {
+        assert.equal(envProbe.stdout.trim(), String(LOW_SPEED_TIME_S), '环境注入的 lowSpeedTime 应该被 git 读到')
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -215,12 +233,40 @@ test('network：noMirror 只保留代理（回退直连时用）', () => {
   assert.ok(fallback.args.every((arg) => !arg.includes('insteadOf')))
 })
 
-test('network：低速中断阈值只跟着镜像出现（回退的直连那次不能带，免得误杀慢速大仓库）', () => {
-  const withMirror = networkExtraArgs('fetch', normalizeNetConfig({ mirrorEnabled: true })).args
-  assert.ok(withMirror.includes('http.lowSpeedLimit=1000'))
-  assert.ok(withMirror.includes('http.lowSpeedTime=60'))
-  const proxyOnly = networkExtraArgs('fetch', normalizeNetConfig({ proxy: 'http://127.0.0.1:7890' })).args
-  assert.ok(proxyOnly.every((arg) => !arg.startsWith('http.lowSpeed')), '只用代理时不该限制速度')
+test('network：低速中断走环境变量，且对每条联网命令都生效（argv 保持干净）', () => {
+  // 契约变了（v0.6.0）：低速中断不再只跟着镜像，而是**每条联网命令都带** ——
+  // 它解释的是「这条连接死没死」，与走哪条线路无关。用户一关镜像（默认就是关的），
+  // 从前就回到了「卡住只能干等 600 秒」。
+  //
+  // 注入方式也换了：不再是 `-c http.lowSpeedLimit=…`，而是 GIT_CONFIG_* 环境变量。
+  // 理由是可观测的 —— `-c` 会一字不落出现在面板的命令回显里，而那是纯实现细节。
+  for (const op of ['fetch', 'pull', 'push', 'clone', 'ls-remote']) {
+    const env = networkEnv(op)
+    assert.equal(env.GIT_CONFIG_COUNT, '2', op + ' 应该注入两条配置：' + JSON.stringify(env))
+    assert.equal(env.GIT_CONFIG_KEY_0, 'http.lowSpeedLimit')
+    assert.equal(env.GIT_CONFIG_VALUE_0, String(LOW_SPEED_LIMIT))
+    assert.equal(env.GIT_CONFIG_KEY_1, 'http.lowSpeedTime')
+    assert.equal(env.GIT_CONFIG_VALUE_1, String(LOW_SPEED_TIME_S))
+  }
+  // 本地命令不该多背一层环境。
+  for (const op of ['status', 'diff', 'commit', 'branches', '']) {
+    assert.deepEqual(networkEnv(op), {}, op + ' 不是联网命令，不该带网络卫生变量')
+  }
+  // argv 里**不能**再出现这两条：它们会污染命令回显与工具记录。
+  for (const op of ['fetch', 'pull', 'push']) {
+    const args = networkExtraArgs(op, normalizeNetConfig({ mirrorEnabled: true })).args
+    assert.ok(args.every((arg) => !arg.includes('lowSpeed')), op + ' 的 argv 里不该有低速参数：' + JSON.stringify(args))
+  }
+})
+
+test('network：低速中断接入外层已存在的 GIT_CONFIG_COUNT（不覆盖别人的注入）', () => {
+  const env = gitConfigEnv([['a.b', '1']], 3)
+  assert.equal(env.GIT_CONFIG_COUNT, '4')
+  assert.equal(env.GIT_CONFIG_KEY_3, 'a.b')
+  assert.equal(env.GIT_CONFIG_VALUE_3, '1')
+  // 非法/缺失的 baseCount 当作 0，不能让整组变量变成 NaN 键。
+  assert.equal(gitConfigEnv([['a.b', '1']], Number.NaN).GIT_CONFIG_COUNT, '1')
+  assert.equal(gitConfigEnv([['a.b', '1']], -5).GIT_CONFIG_COUNT, '1')
 })
 
 // ── 3. 失败分类与提示 ─────────────────────────────────────────────────────

@@ -146,6 +146,56 @@ DSH 的 **Git 侧边栏插件**：把 Git 面板做成右侧栏（rightbar）里
 
 ---
 
+## v0.6.0：获取 / 拉取 / 推送时看得见过程，卡住了知道卡在哪
+
+以前点「获取远程」，面板只有一圈转动的点和一个「执行中…」：**一次卡在 TLS 握手上
+的 fetch，与一次真在下载的 fetch，界面上一模一样**。实测那次直连 github 卡了
+121 秒才报 `curl 56 OpenSSL SSL_read: unexpected eof`，而这 121 秒里面板什么也没说。
+
+现在这三件事都改了：
+
+- **进度实时可见**：执行时提示条换成一条实时进度区，逐行显示 git 的进度原文
+  （`Enumerating objects: 5, done.` / `Receiving objects: 45% (9/20), 1.20 MiB |
+  300.00 KiB/s`），并带一个「已用 6.2 秒」。宿主自己再加两句阶段说明
+  （「正在连接远端…」「正在读取仓库状态…」），所以连**还没开始传数据**的那几秒
+  也有字可看 —— 「在连接」与「在下载」从此分得开。
+- **能停**：进度区右侧有「停止」。它 abort 的是那条进度流，宿主在连接断开时
+  **杀掉 git 子进程**（`createProgressSink` → `runGitStream` 的 signal），
+  不会出现「界面上停了、后台还在拉」。
+- **卡死的连接自己会断**：每条联网命令都带 `http.lowSpeedLimit=1000` /
+  `http.lowSpeedTime=60`（连续 60 秒跑不到 1 KB/s 就中止）。以前只有走镜像那次带，
+  而镜像默认是关的 —— 于是直连卡住只能干等 600 秒的联网超时。
+
+实现上有三处值得记：
+
+- **`--progress` 是必需的**：git 只在 stderr 是终端时才输出进度，面板里 stderr 是
+  管道，不加这个开关一行都收不到（`withProgressFlag`，只作用于 fetch/pull/push/
+  clone/pushUpstream/pushSameName）。
+- **进度帧有两个分隔符**：普通行用 `\n`，`Receiving objects: 45%` 那种原地刷新用
+  `\r`。只认 `\n` 会把一次长下载攒成一整行、中途一个字都送不出去
+  （`takeProgressLines`）。ANSI 转义与控制字符在切行时就剥掉。
+- **低速中断走环境变量，不进 argv**：`-c http.lowSpeedLimit=1000` 会一字不落出现在
+  面板的命令回显里（`git -c http.lowSpeedLimit=1000 … fetch`），而那是纯实现细节。
+  改用 git 2.31+ 的 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`
+  （`networkEnv`）：语义等同 `-c`，但 argv 仍是用户认得出的那条命令。
+
+### 顺带修掉的三处「放大器」
+
+1. **只读操作不再排队**：`branches` / `diff` / `show` / `showFile` / `compare` /
+   `stashList` / `logPage` 在注册表里标了 `readOnly: true`，路由据此**跳过按目录的
+   写锁**。它们不写索引、不写引用，git 自己也不会互相拦；让它们陪一次卡住的 fetch
+   排队，代价是整个面板在 fetch 期间失去响应 —— 日志里 `branches` 因此从 112ms
+   变成 **120 秒**，而它跟那次 fetch 毫无关系。
+2. **`curl 56` / `OpenSSL SSL_read` 被认成网络问题**：这两个报错原先漏在
+   `classifyNetworkFailure` 之外，于是面板既不给「去设置 → 网络加速」的入口，
+   也不说这是网络问题，只甩一句英文原文。
+3. **超时/取消与「git 报错退出」区分开**：`runGitStream` 把超时、取消、正常退出
+   归一化成三种可辨的结果（与 `runGit` 同一套说法）。
+
+> 同 v0.4.0：宿主半边不热重载，改完 `lib/*.js` 要重启一次 dsh；面板侧刷新页面即可。
+
+---
+
 ## 它长什么样
 
 1. 点右侧栏的「+」→ 出现功能列表（工作区文件 / 新建终端 / 浏览器 / **Git 面板**）。
